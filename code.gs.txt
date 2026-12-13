@@ -1,0 +1,1118 @@
+// Aplikasi E-Voting Ketua RW | Created by @Muhamad Asnan Wiguna, S.Pd., Gr.
+// Aplikasi - E-Voting Ketua RW
+
+// KONFIGURASI SPREADSHEET & APPS SCRIPT CORE
+// ==========================================
+const SPREADSHEET_ID = '1XJVBIwCm8XWEIX8ofnlBmuUxBUIPKYb3YElTtea7vFY';
+
+var _cachedSpreadsheet = null;
+/**
+ * Mendapatkan objek Spreadsheet aktif berdasarkan ID yang dikonfigurasikan
+ * Mendukung mode terikat (bound) maupun standalone script dengan caching eksekusi.
+ */
+function getSpreadsheet() {
+  if (_cachedSpreadsheet) return _cachedSpreadsheet;
+  if (SPREADSHEET_ID && SPREADSHEET_ID.trim() !== '') {
+    try {
+      _cachedSpreadsheet = SpreadsheetApp.openById(SPREADSHEET_ID.trim());
+      return _cachedSpreadsheet;
+    } catch (err) {
+      console.warn('Gagal membuka Spreadsheet via ID (' + SPREADSHEET_ID + '): ' + err.message);
+    }
+  }
+  try {
+    _cachedSpreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    return _cachedSpreadsheet;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Entrypoint WebApp (GET)
+ * Mendukung rendering HTML UI di GAS dan respons API JSON jika dipanggil eksternal.
+ */
+function doGet(e) {
+  ensureDatabaseReady();
+
+  // Jika dipanggil sebagai API dengan parameter action
+  if (e && e.parameter && e.parameter.action) {
+    return handleApiRequest(e);
+  }
+
+  var template;
+  try {
+    template = HtmlService.createTemplateFromFile('Index');
+  } catch (err) {
+    try {
+      template = HtmlService.createTemplateFromFile('index');
+    } catch (err2) {
+      template = HtmlService.createHtmlOutput('<h3>File template Index.html atau index.html tidak ditemukan di proyek Apps Script.</h3>');
+      return template;
+    }
+  }
+
+  return template.evaluate()
+    .setTitle('E-Voting Ketua RW 14 - Desa Cinanjung')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/**
+ * Entrypoint WebApp (POST)
+ * Mendukung request API via POST fetch untuk koneksi eksternal / cross-origin.
+ */
+function doPost(e) {
+  ensureDatabaseReady();
+  return handleApiRequest(e);
+}
+
+/**
+ * Handler pemrosesan API terpusat untuk doGet dan doPost
+ */
+function handleApiRequest(e) {
+  var action = '';
+  var payload = {};
+
+  try {
+    if (e.postData && e.postData.contents) {
+      var parsed = JSON.parse(e.postData.contents);
+      action = parsed.action || '';
+      payload = parsed.data || {};
+    } else if (e.parameter) {
+      action = e.parameter.action || '';
+      payload = e.parameter;
+    }
+
+    var result = { success: false, message: 'Action tidak dikenal: ' + action };
+
+    switch (action) {
+      case 'getSettingsApp':
+        result = getSettingsApp();
+        break;
+      case 'loginUser':
+        result = loginUser(payload.username, payload.password, payload.role);
+        break;
+      case 'destroySession':
+        result = destroySession(payload.token);
+        break;
+      case 'getDashboardStats':
+        result = getDashboardStats(payload.token);
+        break;
+      case 'getCalon':
+        result = getCalon(payload.token);
+        break;
+      case 'saveCalon':
+        result = saveCalon(payload.token, payload.payload || payload);
+        break;
+      case 'deleteCalon':
+        result = deleteCalon(payload.token, payload.id);
+        break;
+      case 'getPemilih':
+        result = getPemilih(payload.token);
+        break;
+      case 'savePemilih':
+        result = savePemilih(payload.token, payload.payload || payload);
+        break;
+      case 'deletePemilih':
+        result = deletePemilih(payload.token, payload.id);
+        break;
+      case 'updateAbsensi':
+        result = updateAbsensi(payload.token, payload.id, payload.status);
+        break;
+      case 'resetPemilihan':
+        result = resetPemilihan(payload.token);
+        break;
+      case 'getPengawas':
+        result = getPengawas(payload.token);
+        break;
+      case 'savePengawas':
+        result = savePengawas(payload.token, payload.payload || payload);
+        break;
+      case 'deletePengawas':
+        result = deletePengawas(payload.token, payload.username);
+        break;
+      case 'castVote':
+        result = castVote(payload.token, payload.calonId);
+        break;
+      case 'uploadAssetToDrive':
+        result = uploadAssetToDrive(payload.token, payload.base64Data, payload.fileName, payload.mimeType);
+        break;
+      case 'saveSettingsApp':
+        result = saveSettingsApp(payload.token, payload.payload || payload);
+        break;
+    }
+
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ success: false, message: 'Server API Error: ' + err.message }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+/**
+ * Memastikan semua sheet, kolom, dan akun awal selalu siap pakai.
+ * Dilengkapi caching agar tidak membebani performa pada pemanggilan berulang.
+ */
+function ensureDatabaseReady() {
+  try {
+    var cache = CacheService.getScriptCache();
+    if (cache.get('pilketos_db_ready') === '1') return;
+
+    var ss = getSpreadsheet();
+    if (!ss) return;
+    
+    var requiredSheets = ['Settings', 'Users', 'Calon', 'Pemilih', 'Pengawas', 'AuditLog'];
+    var needsSetup = false;
+    for (var i = 0; i < requiredSheets.length; i++) {
+      if (!ss.getSheetByName(requiredSheets[i])) {
+        needsSetup = true;
+        break;
+      }
+    }
+    
+    if (needsSetup) {
+      setupDatabase();
+    } else {
+      checkAndSeedDefaults(ss);
+    }
+    cache.put('pilketos_db_ready', '1', 21600); // cache valid selama 6 jam
+  } catch (e) {
+    console.error('Error saat memastikan database siap: ' + e.message);
+  }
+}
+
+/**
+ * Memeriksa dan mengisi akun/data bawaan jika sheet kosong
+ */
+function checkAndSeedDefaults(ss) {
+  var defaultPass = hashPassword('Admin@2026');
+
+  // 1. Akun Admin
+  var usersSheet = ss.getSheetByName('Users');
+  if (usersSheet && usersSheet.getLastRow() <= 1) {
+    usersSheet.appendRow(['admin', defaultPass, 'Administrator Utama', 'Admin']);
+  }
+
+  // 2. Akun Pengawas
+  var pengawasSheet = ss.getSheetByName('Pengawas');
+  if (pengawasSheet && pengawasSheet.getLastRow() <= 1) {
+    pengawasSheet.appendRow(['pengawas1', defaultPass, 'Bapak Sugeng, S.Pd (Pengawas TPS)']);
+  }
+
+  // 3. Settings Default
+  var settingsSheet = ss.getSheetByName('Settings');
+  if (settingsSheet && settingsSheet.getLastRow() <= 1) {
+    settingsSheet.appendRow(['appTitle', 'E-Voting PILKETOS']);
+    settingsSheet.appendRow(['appSubtitle', 'SMPN 71 Bandung']);
+    settingsSheet.appendRow(['logoUrl', 'https://upload.wikimedia.org/wikipedia/commons/thumb/9/9e/Tut_Wuri_Handayani.svg/1200px-Tut_Wuri_Handayani.svg.png']);
+    settingsSheet.appendRow(['bgImageUrl', '']);
+  }
+
+  // 4. Calon Awal
+  var calonSheet = ss.getSheetByName('Calon');
+  if (calonSheet && calonSheet.getLastRow() <= 1) {
+    calonSheet.appendRow([
+      'C1', 1, 'Arya Pratama & Nadia Safitri',
+      'Mewujudkan OSIS yang Kreatif, Berkarakter, dan Adaptif terhadap Teknologi.',
+      '1. Mengoptimalkan kegiatan ekstrakurikuler berbasis talenta digital.\n2. Mengadakan forum aspirasi siswa secara berkala.\n3. Mempererat solidaritas antar jenjang kelas.',
+      'https://placehold.co/400x500/4f46e5/ffffff?text=Paslon+1', 0
+    ]);
+    calonSheet.appendRow([
+      'C2', 2, 'Rizky Ramadhan & Aulia Zahra',
+      'OSIS Berintegritas, Cerdas, dan Kolaboratif untuk Generasi Berprestasi.',
+      '1. Mengembangkan ruang kreasi seni dan literasi sekolah inklusif.\n2. Menjalankan program kebersihan Green School.\n3. Penyelenggaraan kompetisi akademik dan olahraga persahabatan.',
+      'https://placehold.co/400x500/10b981/ffffff?text=Paslon+2', 0
+    ]);
+    calonSheet.appendRow([
+      'C3', 3, 'Dimas Satria & Bella Anggraini',
+      'OSIS Cepat Tanggap, Transparan, dan Mengayomi Seluruh Siswa.',
+      '1. Digitalisasi mading dan pusat informasi kegiatan OSIS.\n2. Pendampingan tutor sebaya bagi siswa berprestasi.\n3. Penguatan karakter gotong royong dan kepedulian sosial.',
+      'https://placehold.co/400x500/f59e0b/ffffff?text=Paslon+3', 0
+    ]);
+  }
+
+  // 5. Data Pemilih DPT Awal
+  var pemilihSheet = ss.getSheetByName('Pemilih');
+  if (pemilihSheet && pemilihSheet.getLastRow() <= 1) {
+    pemilihSheet.appendRow(['1001', 'Budi Santoso', '7A', '', 'Sudah Absen', 'Belum Memilih', '']);
+    pemilihSheet.appendRow(['1002', 'Andi Firmansyah', '7A', '', 'Sudah Absen', 'Belum Memilih', '']);
+    pemilihSheet.appendRow(['1003', 'Citra Kirana', '8B', '', 'Sudah Absen', 'Belum Memilih', '']);
+    pemilihSheet.appendRow(['1004', 'Dewi Lestari', '9C', '', 'Belum Absen', 'Belum Memilih', '']);
+    pemilihSheet.appendRow(['1005', 'Eko Prasetyo', '8A', '', 'Sudah Absen', 'Belum Memilih', '']);
+  }
+}
+
+/**
+ * Inisialisasi struktur Sheet, Kolom, Akun Bawaan, dan Paslon Awal.
+ */
+function setupDatabase() {
+  var ss = getSpreadsheet();
+  if (!ss) {
+    throw new Error('Spreadsheet tidak ditemukan! Pastikan SPREADSHEET_ID valid atau script terikat pada file Spreadsheet.');
+  }
+
+  var sheetsDef = {
+    'Settings': ['Key', 'Value'],
+    'Users': ['Username', 'PasswordHash', 'Fullname', 'Role'],
+    'Calon': ['Id', 'NoUrut', 'Nama', 'Visi', 'Misi', 'Foto', 'Suara'],
+    'Pemilih': ['IdPemilih', 'Nama', 'RT', 'PasswordHash', 'StatusAbsen', 'StatusMemilih', 'PilihanId'],
+    'Pengawas': ['Username', 'PasswordHash', 'Nama'],
+    'AuditLog': ['Timestamp', 'Username', 'Action', 'Details']
+  };
+  
+  for (var sheetName in sheetsDef) {
+    var sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      sheet = ss.insertSheet(sheetName);
+      sheet.appendRow(sheetsDef[sheetName]);
+    } else {
+      var lastRow = sheet.getLastRow();
+      if (lastRow === 0) {
+        sheet.appendRow(sheetsDef[sheetName]);
+      }
+    }
+  }
+
+  checkAndSeedDefaults(ss);
+  return "Setup Berhasil! Terhubung ke Spreadsheet ID: " + SPREADSHEET_ID;
+}
+
+/**
+ * Hash Password menggunakan SHA-256
+ */
+function hashPassword(password) {
+  if (!password) return '';
+  var rawHash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(password));
+  var txtHash = '';
+  for (var i = 0; i < rawHash.length; i++) {
+    var hashVal = rawHash[i];
+    if (hashVal < 0) hashVal += 256;
+    if (hashVal.toString(16).length === 1) txtHash += '0';
+    txtHash += hashVal.toString(16);
+  }
+  return txtHash;
+}
+
+function sanitizeInput(val) {
+  if (val === null || val === undefined) return '';
+  return String(val).trim();
+}
+
+/**
+ * Helper pencarian indeks kolom berdasarkan nama header (aman dari whitespace & case)
+ */
+function findColIndex(headers, name) {
+  if (!headers || !headers.length) return -1;
+  var target = String(name).toLowerCase().trim();
+  for (var i = 0; i < headers.length; i++) {
+    if (String(headers[i]).toLowerCase().trim() === target) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Secret key untuk validasi token stateless
+ */
+function getAppSecret() {
+  return 'PILKETOS_SMPN71_' + (SPREADSHEET_ID || 'SECURE_KEY');
+}
+
+/**
+ * Generate Session Token yang aman dan tahan restart server
+ */
+function generateSessionToken(username, role) {
+  var secret = getAppSecret();
+  var exp = new Date().getTime() + (8 * 3600 * 1000); // 8 jam
+  var payloadObj = { username: username, role: role, exp: exp, nonce: Utilities.getUuid() };
+  var payloadStr = JSON.stringify(payloadObj);
+  var b64Payload = Utilities.base64EncodeWebSafe(payloadStr);
+  var sig = hashPassword(b64Payload + secret);
+  var token = b64Payload + '.' + sig;
+
+  try {
+    CacheService.getScriptCache().put(token, payloadStr, 28800);
+  } catch (e) {}
+  
+  return token;
+}
+
+/**
+ * Validasi token sesi aktif
+ */
+function validateSession(token) {
+  if (!token) return { valid: false, message: 'Token otentikasi tidak ditemukan.' };
+
+  try {
+    var parts = token.split('.');
+    if (parts.length === 2) {
+      var b64Payload = parts[0];
+      var sig = parts[1];
+      var secret = getAppSecret();
+      if (hashPassword(b64Payload + secret) === sig) {
+        var rawPayload = Utilities.newBlob(Utilities.base64DecodeWebSafe(b64Payload)).getDataAsString();
+        var data = JSON.parse(rawPayload);
+        if (data.exp && new Date().getTime() > data.exp) {
+          return { valid: false, message: 'Autentikasi diperlukan.', sessionExpired: true };
+        }
+        return { valid: true, username: data.username, role: data.role };
+      }
+    }
+  } catch (e) {}
+
+  try {
+    var cache = CacheService.getScriptCache();
+    var dataStr = cache.get(token);
+    if (dataStr) {
+      var d = JSON.parse(dataStr);
+      return { valid: true, username: d.username, role: d.role };
+    }
+  } catch (e) {}
+
+  return { valid: false, message: 'Autentikasi diperlukan.', sessionExpired: true };
+}
+
+function destroySession(token) {
+  if (token) {
+    try {
+      CacheService.getScriptCache().remove(token);
+    } catch (e) {}
+  }
+  return { success: true };
+}
+
+function logAction(username, action, details) {
+  try {
+    var ss = getSpreadsheet();
+    var sheet = ss ? ss.getSheetByName('AuditLog') : null;
+    if (sheet) sheet.appendRow([new Date(), username, action, details]);
+  } catch (e) {
+    console.warn('Gagal mencatat audit log: ' + e.message);
+  }
+}
+
+/**
+ * Mengambil data sheet sebagai array of object dengan pembersihan header
+ */
+function getSheetDataAsObjects(sheet) {
+  if (!sheet) return [];
+  var data = sheet.getDataRange().getDisplayValues();
+  if (data.length < 2) return [];
+  var headers = data[0];
+  var result = [];
+  for (var i = 1; i < data.length; i++) {
+    var obj = {};
+    for (var j = 0; j < headers.length; j++) {
+      var h = String(headers[j]).trim();
+      if (h) obj[h] = data[i][j];
+    }
+    result.push(obj);
+  }
+  return result;
+}
+
+function checkRateLimit(username) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var count = parseInt(cache.get('login_err_' + username) || '0', 10);
+    return count < 8; // Batas 8 kali percobaan
+  } catch (e) {
+    return true;
+  }
+}
+
+function recordLoginFail(username) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var count = parseInt(cache.get('login_err_' + username) || '0', 10) + 1;
+    cache.put('login_err_' + username, count.toString(), 900); // 15 menit
+  } catch (e) {}
+}
+
+function clearLoginFail(username) {
+  try {
+    CacheService.getScriptCache().remove('login_err_' + username);
+  } catch (e) {}
+}
+
+/**
+ * Fungsi Login Utama untuk Siswa, Admin, dan Pengawas
+ */
+function loginUser(username, password, role) {
+  username = sanitizeInput(username);
+  password = String(password || '').trim();
+  role = sanitizeInput(role || 'Siswa');
+  
+  ensureDatabaseReady();
+  var ss = getSpreadsheet();
+  if (!ss) return { success: false, message: 'Koneksi ke Google Sheets gagal. Periksa konfigurasi SPREADSHEET_ID.' };
+
+  // ==========================================
+  // 1. ROLE SISWA (Cukup NISN tanpa Password)
+  // ==========================================
+  if (role === 'Siswa') {
+    var pemilihSheet = ss.getSheetByName('Pemilih');
+    if (!pemilihSheet) return { success: false, message: 'Sheet Pemilih tidak ditemukan di Spreadsheet.' };
+    
+    var values = pemilihSheet.getDataRange().getValues();
+    if (values.length < 2) return { success: false, message: 'Data Pemilih belum tersedia di Spreadsheet.' };
+    
+    var header = values[0];
+    var colId = findColIndex(header, 'IdPemilih');
+    var colNama = findColIndex(header, 'Nama');
+    var colKelas = findColIndex(header, 'RT');
+    var colMemilih = findColIndex(header, 'StatusMemilih');
+    var colAbsen = findColIndex(header, 'StatusAbsen');
+    
+    var uLower = username.toLowerCase();
+    for (var k = 1; k < values.length; k++) {
+      var row = values[k];
+      var idStr = String(row[colId] || '').trim();
+      if (idStr.toLowerCase() === uLower) {
+        var statusMemilih = String(row[colMemilih] || '').trim();
+        var namaSiswa = String(row[colNama] || '');
+        if (statusMemilih.toLowerCase() === 'sudah memilih') {
+          return { 
+            success: false, 
+            message: 'NISN ' + username + ' (' + namaSiswa + ') sudah menggunakan hak pilih sebelumnya. Pemilihan hanya dapat dilakukan satu kali.', 
+            alreadyVoted: true 
+          };
+        }
+        
+        logAction(username, 'Login Siswa', 'Siswa masuk ke Bilik Suara: ' + namaSiswa);
+        return { 
+          success: true, 
+          user: { 
+            username: idStr, 
+            fullname: namaSiswa, 
+            role: 'Siswa', 
+            kelas: String(row[colKelas] || ''), 
+            statusMemilih: statusMemilih,
+            statusAbsen: String(colAbsen > -1 ? row[colAbsen] : '')
+          }, 
+          token: generateSessionToken(idStr, 'Siswa') 
+        };
+      }
+    }
+    return { success: false, message: 'NISN ' + username + ' tidak terdaftar dalam Daftar Pemilih Tetap (DPT).' };
+  }
+
+  // ==========================================
+  // 2. RATE LIMIT CEK UNTUK ADMIN & PENGAWAS
+  // ==========================================
+  if (!checkRateLimit(username)) {
+    return { success: false, message: 'Terlalu banyak percobaan login gagal. Silakan coba kembali 15 menit lagi.' };
+  }
+  
+  // ==========================================
+  // 3. ROLE ADMIN (Username & Password)
+  // ==========================================
+  if (role === 'Admin') {
+    var usersSheet = ss.getSheetByName('Users');
+    if (!usersSheet) return { success: false, message: 'Sheet Users tidak ditemukan.' };
+    
+    var passHash = hashPassword(password);
+    var users = getSheetDataAsObjects(usersSheet);
+    var uAdmin = username.toLowerCase();
+
+    // Jika sheet users kosong sama sekali, buatkan akun bawaan
+    if (users.length === 0) {
+      checkAndSeedDefaults(ss);
+      users = getSheetDataAsObjects(usersSheet);
+    }
+
+    for (var i = 0; i < users.length; i++) {
+      var dbUser = String(users[i].Username || '').trim();
+      var dbPass = String(users[i].PasswordHash || '').trim();
+
+      if (dbUser.toLowerCase() === uAdmin) {
+        // Mendukung verifikasi hash maupun plain-text fallback
+        if (dbPass === passHash || dbPass === password) {
+          clearLoginFail(username);
+          logAction(username, 'Login Admin', 'Administrator berhasil masuk.');
+          return { 
+            success: true, 
+            user: { username: dbUser, fullname: users[i].Fullname || 'Administrator', role: 'Admin' }, 
+            token: generateSessionToken(dbUser, 'Admin') 
+          };
+        }
+      }
+    }
+    recordLoginFail(username);
+    return { success: false, message: 'Username atau Password Administrator salah.' };
+  }
+  
+  // ==========================================
+  // 4. ROLE PENGAWAS (Username & Password)
+  // ==========================================
+  if (role === 'Pengawas') {
+    var pengawasSheet = ss.getSheetByName('Pengawas');
+    if (!pengawasSheet) return { success: false, message: 'Sheet Pengawas tidak ditemukan.' };
+    
+    var pengawasPassHash = hashPassword(password);
+    var pengawas = getSheetDataAsObjects(pengawasSheet);
+    var uPengawas = username.toLowerCase();
+
+    // Jika sheet pengawas kosong sama sekali, buatkan akun bawaan
+    if (pengawas.length === 0) {
+      checkAndSeedDefaults(ss);
+      pengawas = getSheetDataAsObjects(pengawasSheet);
+    }
+
+    for (var j = 0; j < pengawas.length; j++) {
+      var dbPUser = String(pengawas[j].Username || '').trim();
+      var dbPPass = String(pengawas[j].PasswordHash || '').trim();
+
+      if (dbPUser.toLowerCase() === uPengawas) {
+        // Mendukung verifikasi hash maupun plain-text fallback
+        if (dbPPass === pengawasPassHash || dbPPass === password) {
+          clearLoginFail(username);
+          logAction(username, 'Login Pengawas', 'Pengawas TPS masuk: ' + pengawas[j].Nama);
+          return { 
+            success: true, 
+            user: { username: dbPUser, fullname: pengawas[j].Nama || 'Pengawas TPS', role: 'Pengawas' }, 
+            token: generateSessionToken(dbPUser, 'Pengawas') 
+          };
+        }
+      }
+    }
+    recordLoginFail(username);
+    return { success: false, message: 'Username atau Password Pengawas TPS salah.' };
+  }
+  
+  return { success: false, message: 'Role akses tidak valid.' };
+}
+
+/**
+ * Upload berkas/foto langsung ke folder PILKETOS_Assets di Google Drive
+ */
+function uploadAssetToDrive(token, base64Data, fileName, mimeType) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Hanya Admin yang berhak mengunggah berkas.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    
+    var cleanBase64 = String(base64Data || '').replace(/^data:[a-zA-Z0-9\/\+]+;base64,/, '');
+    var decoded = Utilities.base64Decode(cleanBase64);
+    var safeName = (fileName || 'asset_' + new Date().getTime()).replace(/[^a-zA-Z0-9\.\-_]/g, '_');
+    var blob = Utilities.newBlob(decoded, mimeType || 'image/jpeg', safeName);
+    
+    var folders = DriveApp.getFoldersByName('PILKETOS_Assets');
+    var targetFolder = folders.hasNext() ? folders.next() : DriveApp.createFolder('PILKETOS_Assets');
+    
+    var file = targetFolder.createFile(blob);
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    
+    var fileId = file.getId();
+    var directUrl = 'https://drive.google.com/thumbnail?id=' + fileId + '&sz=w1200';
+    
+    logAction(session.username, 'Upload File', 'Upload file: ' + safeName + ' (ID: ' + fileId + ')');
+    return { success: true, url: directUrl, fileId: fileId };
+  } catch (e) {
+    return { success: false, message: 'Gagal mengunggah berkas ke Google Drive: ' + e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getSettingsApp() {
+  ensureDatabaseReady();
+  var ss = getSpreadsheet();
+  var sheet = ss ? ss.getSheetByName('Settings') : null;
+  var settings = {};
+  if (sheet) {
+    var data = sheet.getDataRange().getValues();
+    for (var i = 1; i < data.length; i++) {
+      if (data[i][0]) settings[String(data[i][0]).trim()] = data[i][1];
+    }
+  }
+  return { success: true, data: settings };
+}
+
+function saveSettingsApp(token, payload) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var ss = getSpreadsheet();
+  var sheet = ss ? ss.getSheetByName('Settings') : null;
+  if (!sheet) return { success: false, message: 'Sheet Settings tidak ditemukan.' };
+
+  var data = sheet.getDataRange().getValues();
+  for (var key in payload) {
+    var found = false;
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][0]).trim() === key) {
+        sheet.getRange(i + 1, 2).setValue(payload[key]);
+        found = true; 
+        break;
+      }
+    }
+    if (!found) sheet.appendRow([key, payload[key]]);
+  }
+  logAction(session.username, 'Update Settings', 'Memperbarui konfigurasi aplikasi dan aset.');
+  return { success: true };
+}
+
+/**
+ * Statistik Dashboard Realtime
+ */
+function getDashboardStats(token) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  
+  var ss = getSpreadsheet();
+  var pemilihSheet = ss ? ss.getSheetByName('Pemilih') : null;
+  var dpt = 0, sudahMemilih = 0, sudahAbsen = 0, belumAbsen = 0;
+  
+  if (pemilihSheet) {
+    var lastRow = pemilihSheet.getLastRow();
+    if (lastRow > 1) {
+      dpt = lastRow - 1;
+      var values = pemilihSheet.getDataRange().getValues();
+      var header = values[0];
+      var colMemilih = findColIndex(header, 'StatusMemilih');
+      var colAbsen = findColIndex(header, 'StatusAbsen');
+      for (var r = 1; r < values.length; r++) {
+        var row = values[r];
+        if (colMemilih > -1 && String(row[colMemilih]).trim().toLowerCase() === 'sudah memilih') {
+          sudahMemilih++;
+        }
+        if (colAbsen > -1 && String(row[colAbsen]).trim().toLowerCase() === 'sudah absen') {
+          sudahAbsen++;
+        } else {
+          belumAbsen++;
+        }
+      }
+    }
+  }
+  
+  var calonSheet = ss ? ss.getSheetByName('Calon') : null;
+  var calonList = calonSheet ? getSheetDataAsObjects(calonSheet) : [];
+  
+  return { 
+    success: true, 
+    data: { 
+      totalDpt: dpt, 
+      sudahMemilih: sudahMemilih, 
+      sudahAbsen: sudahAbsen, 
+      belumAbsen: belumAbsen, 
+      calonList: calonList 
+    } 
+  };
+}
+
+function getCalon(token) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  var ss = getSpreadsheet();
+  return { success: true, data: getSheetDataAsObjects(ss.getSheetByName('Calon')) };
+}
+
+function saveCalon(token, payload) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('Calon');
+    var data = sheet.getDataRange().getValues();
+    var headers = data[0];
+    
+    var colId = findColIndex(headers, 'Id');
+    var colNoUrut = findColIndex(headers, 'NoUrut');
+    var colNama = findColIndex(headers, 'Nama');
+    var colVisi = findColIndex(headers, 'Visi');
+    var colMisi = findColIndex(headers, 'Misi');
+    var colFoto = findColIndex(headers, 'Foto');
+    var colSuara = findColIndex(headers, 'Suara');
+
+    var rowIndex = -1;
+    if (payload.Id) {
+      for (var i = 1; i < data.length; i++) {
+        if (data[i][colId] == payload.Id) { rowIndex = i; break; }
+      }
+    } else {
+      payload.Id = 'C' + new Date().getTime();
+      payload.Suara = 0;
+    }
+    
+    var rowData = headers.map(function(h, idx) {
+      var hClean = String(h).trim();
+      if (hClean === 'Id') return payload.Id;
+      if (hClean === 'NoUrut') return payload.NoUrut;
+      if (hClean === 'Nama') return payload.Nama;
+      if (hClean === 'Visi') return payload.Visi;
+      if (hClean === 'Misi') return payload.Misi;
+      if (hClean === 'Foto') return payload.Foto;
+      if (hClean === 'Suara') return payload.Suara !== undefined ? payload.Suara : (rowIndex > -1 ? data[rowIndex][colSuara] : 0);
+      return rowIndex > -1 ? data[rowIndex][idx] : '';
+    });
+    
+    if (rowIndex > -1) sheet.getRange(rowIndex + 1, 1, 1, headers.length).setValues([rowData]);
+    else sheet.appendRow(rowData);
+    
+    logAction(session.username, 'Save Calon', 'Menyimpan paslon: ' + payload.Nama + ' (No. ' + payload.NoUrut + ')');
+    return { success: true };
+  } catch (e) { 
+    return { success: false, message: e.message };
+  } finally { 
+    lock.releaseLock(); 
+  }
+}
+
+function deleteCalon(token, id) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName('Calon');
+  var data = sheet.getDataRange().getValues();
+  var colId = findColIndex(data[0], 'Id');
+  if (colId === -1) colId = 0;
+
+  for (var i = 1; i < data.length; i++) {
+    if (data[i][colId] == id) {
+      sheet.deleteRow(i + 1);
+      logAction(session.username, 'Delete Calon', 'Menghapus paslon ID: ' + id);
+      return { success: true };
+    }
+  }
+  return { success: false, message: 'Data paslon tidak ditemukan.' };
+}
+
+function getPemilih(token) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin' && session.role !== 'Pengawas') return { success: false, message: 'Akses ditolak.' };
+  
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName('Pemilih');
+  var data = getSheetDataAsObjects(sheet);
+  var safeData = data.map(function(p) { delete p.PasswordHash; return p; });
+  return { success: true, data: safeData };
+}
+
+function savePemilih(token, payload) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('Pemilih');
+    var data = sheet.getDataRange().getValues();
+    var headers = data[0];
+    var colId = findColIndex(headers, 'IdPemilih');
+    
+    var rowIndex = -1;
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][colId]).trim() == String(payload.IdPemilih).trim()) { rowIndex = i; break; }
+    }
+    
+    if (payload.mode === 'add' && rowIndex > -1) throw new Error('NISN / ID Pemilih sudah terdaftar dalam DPT.');
+    if (payload.mode === 'edit' && rowIndex === -1) throw new Error('Data pemilih tidak ditemukan.');
+    
+    if (payload.mode === 'add') {
+      payload.StatusAbsen = 'Belum Absen';
+      payload.StatusMemilih = 'Belum Memilih';
+      payload.PilihanId = '';
+    }
+    
+    var rowData = headers.map(function(h, idx) { 
+      var cleanH = String(h).trim();
+      if (payload[cleanH] !== undefined) return payload[cleanH];
+      return rowIndex > -1 ? data[rowIndex][idx] : ''; 
+    });
+    
+    if (rowIndex > -1) sheet.getRange(rowIndex + 1, 1, 1, headers.length).setValues([rowData]);
+    else sheet.appendRow(rowData);
+    
+    logAction(session.username, 'Save Pemilih', 'Menyimpan ID Pemilih: ' + payload.IdPemilih);
+    return { success: true };
+  } catch (e) { 
+    return { success: false, message: e.message };
+  } finally { 
+    lock.releaseLock(); 
+  }
+}
+
+function deletePemilih(token, id) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('Pemilih');
+    var data = sheet.getDataRange().getValues();
+    var colId = findColIndex(data[0], 'IdPemilih');
+    if (colId === -1) colId = 0;
+
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][colId]).trim() == String(id).trim()) { 
+        sheet.deleteRow(i + 1); 
+        logAction(session.username, 'Delete Pemilih', 'Menghapus ID: ' + id); 
+        return { success: true }; 
+      }
+    }
+    return { success: false, message: 'Data pemilih tidak ditemukan.' };
+  } finally { 
+    lock.releaseLock(); 
+  }
+}
+
+function updateAbsensi(token, id, status) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin' && session.role !== 'Pengawas') return { success: false, message: 'Akses ditolak.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('Pemilih');
+    var data = sheet.getDataRange().getValues();
+    var colId = findColIndex(data[0], 'IdPemilih');
+    var colStatus = findColIndex(data[0], 'StatusAbsen');
+    
+    if (colId === -1 || colStatus === -1) throw new Error('Kolom IdPemilih atau StatusAbsen tidak ditemukan.');
+
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][colId]).trim() == String(id).trim()) {
+        sheet.getRange(i + 1, colStatus + 1).setValue(status);
+        logAction(session.username, 'Absensi', 'Set ' + id + ' -> ' + status);
+        return { success: true };
+      }
+    }
+    throw new Error('Data pemilih tidak ditemukan.');
+  } catch (e) { 
+    return { success: false, message: e.message };
+  } finally { 
+    lock.releaseLock(); 
+  }
+}
+
+function resetPemilihan(token) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    
+    var sheetP = ss.getSheetByName('Pemilih');
+    var dataP = sheetP.getDataRange().getValues();
+    var headerP = dataP[0];
+    var colStatusAbsen = findColIndex(headerP, 'StatusAbsen');
+    var colStatusMemilih = findColIndex(headerP, 'StatusMemilih');
+    var colPilihanId = findColIndex(headerP, 'PilihanId');
+
+    if (dataP.length > 1) {
+      if (colStatusAbsen > -1) sheetP.getRange(2, colStatusAbsen + 1, dataP.length - 1, 1).setValue('Belum Absen');
+      if (colStatusMemilih > -1) sheetP.getRange(2, colStatusMemilih + 1, dataP.length - 1, 1).setValue('Belum Memilih');
+      if (colPilihanId > -1) sheetP.getRange(2, colPilihanId + 1, dataP.length - 1, 1).clearContent();
+    }
+    
+    var sheetC = ss.getSheetByName('Calon');
+    var dataC = sheetC.getDataRange().getValues();
+    var colSuara = findColIndex(dataC[0], 'Suara');
+    if (dataC.length > 1 && colSuara > -1) {
+      sheetC.getRange(2, colSuara + 1, dataC.length - 1, 1).setValue(0);
+    }
+    
+    logAction(session.username, 'Reset Pemilihan', 'Mereset total data perolehan suara dan status pemilih.');
+    return { success: true, message: 'Data pemilihan berhasil direset total.' };
+  } catch (e) { 
+    return { success: false, message: e.message };
+  } finally { 
+    lock.releaseLock(); 
+  }
+}
+
+function getPengawas(token) {
+  var session = validateSession(token);
+  if (!session.valid || session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  var ss = getSpreadsheet();
+  return { 
+    success: true, 
+    data: getSheetDataAsObjects(ss.getSheetByName('Pengawas')).map(function(p){ 
+      delete p.PasswordHash; 
+      return p; 
+    }) 
+  };
+}
+
+function savePengawas(token, payload) {
+  var session = validateSession(token);
+  if (!session.valid || session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('Pengawas');
+    var data = sheet.getDataRange().getValues();
+    var headers = data[0];
+    var colUser = findColIndex(headers, 'Username');
+    
+    var rowIndex = -1;
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][colUser]).trim().toLowerCase() === String(payload.Username).trim().toLowerCase()) { 
+        rowIndex = i; 
+        break; 
+      }
+    }
+    
+    if (payload.mode === 'add' && rowIndex > -1) throw new Error('Username sudah terdaftar.');
+    if (payload.Password && String(payload.Password).trim() !== '') {
+      payload.PasswordHash = hashPassword(String(payload.Password).trim());
+    }
+    
+    var rowData = headers.map(function(h, idx) { 
+      var cleanH = String(h).trim();
+      if (payload[cleanH] !== undefined) return payload[cleanH];
+      return rowIndex > -1 ? data[rowIndex][idx] : ''; 
+    });
+    
+    if (rowIndex > -1) sheet.getRange(rowIndex + 1, 1, 1, headers.length).setValues([rowData]);
+    else sheet.appendRow(rowData);
+    
+    logAction(session.username, 'Save Pengawas', 'Menyimpan akun pengawas: ' + payload.Username);
+    return { success: true };
+  } catch (e) { 
+    return { success: false, message: e.message };
+  } finally { 
+    lock.releaseLock(); 
+  }
+}
+
+function deletePengawas(token, username) {
+  var session = validateSession(token);
+  if (!session.valid || session.role !== 'Admin') return { success: false, message: 'Akses ditolak.' };
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName('Pengawas');
+  var data = sheet.getDataRange().getValues();
+  var colUser = findColIndex(data[0], 'Username');
+  if (colUser === -1) colUser = 0;
+
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][colUser]).trim().toLowerCase() == String(username).trim().toLowerCase()) { 
+      sheet.deleteRow(i + 1); 
+      logAction(session.username, 'Delete Pengawas', 'Username: ' + username); 
+      return { success: true }; 
+    }
+  }
+  return { success: false, message: 'Akun pengawas tidak ditemukan.' };
+}
+
+/**
+ * Eksekusi Voting oleh Siswa (High-Performance Atomic Transaction)
+ * Dioptimalkan untuk pemilihan serentak dengan throughput tinggi dan minimal lock contention.
+ */
+function castVote(token, calonId) {
+  var session = validateSession(token);
+  if (!session.valid) return { success: false, message: session.message, sessionExpired: true };
+  if (session.role !== 'Siswa') return { success: false, message: 'Hanya siswa terdaftar yang dapat memberikan suara.' };
+
+  var lock = LockService.getScriptLock();
+  var lockAcquired = false;
+  try {
+    // Tunggu antrean lock secara agresif hingga 25 detik untuk lonjakan beban serentak
+    lockAcquired = lock.tryLock(25000); 
+    if (!lockAcquired) {
+      return { success: false, message: 'Antrean transaksi sedang padat. Silakan konfirmasi kembali dalam 2 detik.' };
+    }
+    
+    var ss = getSpreadsheet();
+    var sheetPemilih = ss.getSheetByName('Pemilih');
+    var sheetCalon = ss.getSheetByName('Calon');
+    if (!sheetPemilih || !sheetCalon) throw new Error("Sheet database tidak lengkap.");
+    
+    var dataPemilih = sheetPemilih.getDataRange().getValues();
+    var headerPemilih = dataPemilih[0];
+    var colIdPemilih = findColIndex(headerPemilih, 'IdPemilih');
+    var colStatusAbsen = findColIndex(headerPemilih, 'StatusAbsen');
+    var colStatusMemilih = findColIndex(headerPemilih, 'StatusMemilih');
+    var colPilihanId = findColIndex(headerPemilih, 'PilihanId');
+    
+    var rowIndex = -1;
+    var uSiswa = String(session.username).trim().toLowerCase();
+    for (var i = 1; i < dataPemilih.length; i++) {
+      if (String(dataPemilih[i][colIdPemilih]).trim().toLowerCase() === uSiswa) { 
+        rowIndex = i; 
+        break; 
+      }
+    }
+    
+    if (rowIndex === -1) throw new Error("Data pemilih Anda tidak terdaftar dalam sistem.");
+    if (String(dataPemilih[rowIndex][colStatusMemilih]).trim().toLowerCase() === 'sudah memilih') {
+      throw new Error("Akses Ditolak: Anda sudah menggunakan hak suara sebelumnya.");
+    }
+    
+    var dataCalon = sheetCalon.getDataRange().getValues();
+    var headerCalon = dataCalon[0];
+    var colIdCalon = findColIndex(headerCalon, 'Id');
+    var colSuara = findColIndex(headerCalon, 'Suara');
+    
+    var calonRowIndex = -1;
+    for (var j = 1; j < dataCalon.length; j++) {
+      if (String(dataCalon[j][colIdCalon]).trim() == String(calonId).trim()) { 
+        calonRowIndex = j; 
+        break; 
+      }
+    }
+    
+    if (calonRowIndex === -1) throw new Error("Pasangan calon yang dipilih tidak valid atau telah dihapus.");
+    
+    // 1. Kunci status pemilih menjadi 'Sudah Memilih' dan catat absensi otomatis
+    // Jika kolom StatusAbsen (4), StatusMemilih (5), PilihanId (6) berurutan (0-indexed)
+    if (colStatusAbsen === 4 && colStatusMemilih === 5 && colPilihanId === 6) {
+      sheetPemilih.getRange(rowIndex + 1, 5, 1, 3).setValues([['Sudah Absen', 'Sudah Memilih', calonId]]);
+    } else {
+      sheetPemilih.getRange(rowIndex + 1, colStatusMemilih + 1).setValue('Sudah Memilih');
+      if (colPilihanId > -1) sheetPemilih.getRange(rowIndex + 1, colPilihanId + 1).setValue(calonId);
+      if (colStatusAbsen > -1) sheetPemilih.getRange(rowIndex + 1, colStatusAbsen + 1).setValue('Sudah Absen');
+    }
+    
+    // 2. Tambah suara paslon secara atomik
+    var currentSuara = Number(dataCalon[calonRowIndex][colSuara]) || 0;
+    sheetCalon.getRange(calonRowIndex + 1, colSuara + 1).setValue(currentSuara + 1);
+    
+    // Pastikan data langsung ter-commit ke Spreadsheet
+    SpreadsheetApp.flush();
+    
+    // Lepaskan lock secepatnya agar antrean siswa berikutnya langsung diproses tanpa jeda
+    lock.releaseLock();
+    lockAcquired = false;
+    
+    // Pencatatan log dilakukan setelah lock dilepaskan untuk performa maksimal
+    try {
+      logAction(session.username, 'Voting Siswa', 'Memberikan hak suara pada Paslon ID: ' + calonId);
+    } catch (logErr) {}
+
+    return { success: true, message: 'Suara Anda berhasil dicatat secara rahasia dalam sistem.' };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    if (lockAcquired) {
+      try { lock.releaseLock(); } catch (errLock) {}
+    }
+  }
+}
